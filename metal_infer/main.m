@@ -1491,6 +1491,7 @@ static void print_usage(const char *prog) {
     printf("  --verify         Verify Metal output against CPU reference\n");
     printf("  --fast           Use threadgroup-optimized shader\n");
     printf("  --model PATH     Model path (default: built-in)\n");
+    printf("  --experts-dir PATH  Parent of packed_experts/ (overrides FLASH_MOE_EXPERTS_DIR, cwd, --model)\n");
     printf("  --help           This message\n");
 }
 
@@ -1508,6 +1509,9 @@ int main(int argc, char **argv) {
         snprintf(default_model_path, sizeof(default_model_path), "%s/%s",
                  getenv("HOME") ? getenv("HOME") : "/tmp", MODEL_PATH_SUFFIX);
         const char *model_path = default_model_path;
+        const char *experts_dir = NULL;  // resolved below from CLI > env > cwd > model_path
+
+        enum { OPT_EXPERTS_DIR = 0x100 };
 
         static struct option long_options[] = {
             {"layer",     required_argument, 0, 'l'},
@@ -1519,6 +1523,7 @@ int main(int argc, char **argv) {
             {"verify",    no_argument,       0, 'v'},
             {"fast",      no_argument,       0, 'f'},
             {"model",     required_argument, 0, 'p'},
+            {"experts-dir", required_argument, 0, OPT_EXPERTS_DIR},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
         };
@@ -1535,9 +1540,24 @@ int main(int argc, char **argv) {
                 case 'v': do_verify = 1; break;
                 case 'f': use_fast = 3; break;  // v3 tiled+SIMD shader
                 case 'p': model_path = optarg; break;
+                case OPT_EXPERTS_DIR: experts_dir = optarg; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default:  print_usage(argv[0]); return 1;
             }
+        }
+
+        // Resolve experts_dir: CLI > env > cwd > model_path (legacy).
+        if (!experts_dir) {
+            const char *env_dir = getenv("FLASH_MOE_EXPERTS_DIR");
+            if (env_dir && env_dir[0]) experts_dir = env_dir;
+        }
+        if (!experts_dir) {
+            if (access("packed_experts/layer_00.bin", R_OK) == 0) {
+                experts_dir = ".";
+            }
+        }
+        if (!experts_dir) {
+            experts_dir = model_path;  // legacy fallback
         }
 
         // Clamp K to valid range
@@ -1578,7 +1598,7 @@ int main(int argc, char **argv) {
             double t_open = now_ms();
             for (int i = 0; i < NUM_LAYERS; i++) {
                 char path[1024];
-                snprintf(path, sizeof(path), "%s/packed_experts/layer_%02d.bin", model_path, i);
+                snprintf(path, sizeof(path), "%s/packed_experts/layer_%02d.bin", experts_dir, i);
                 layer_fds[i] = open(path, O_RDONLY);
                 if (layer_fds[i] < 0) {
                     fprintf(stderr, "ERROR: Cannot open %s: %s\n", path, strerror(errno));
@@ -1656,7 +1676,7 @@ int main(int argc, char **argv) {
         // ---- Open single packed expert file (original single-layer modes) ----
         char packed_path[1024];
         snprintf(packed_path, sizeof(packed_path),
-                 "%s/packed_experts/layer_%02d.bin", model_path, layer_idx);
+                 "%s/packed_experts/layer_%02d.bin", experts_dir, layer_idx);
 
         printf("[io] Opening: %s\n", packed_path);
         int packed_fd = open(packed_path, O_RDONLY);

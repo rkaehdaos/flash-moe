@@ -213,8 +213,11 @@ def write_layout(output_dir):
 
 def main():
     parser = argparse.ArgumentParser(description="Repack expert weights into contiguous per-layer binary files")
-    parser.add_argument('--index', default='/Users/danielwoods/Workspace/ane-research/expert_index.json',
-                        help='Path to expert_index.json')
+    parser.add_argument('--index', default='expert_index.json',
+                        help='Path to expert_index.json (default: ./expert_index.json)')
+    parser.add_argument('--output-dir', default=None,
+                        help='Output directory for packed_experts/ (default: ./packed_experts; '
+                             'use "<MODEL>" to write into the model dir for legacy layout)')
     parser.add_argument('--layers', default=None,
                         help='Layer spec: "all", "0-4", "0,5,10" (default: all)')
     parser.add_argument('--dry-run', action='store_true',
@@ -233,7 +236,12 @@ def main():
         print("ABORTING: component size mismatch")
         sys.exit(1)
 
-    output_dir = os.path.join(model_path, "packed_experts")
+    if args.output_dir is None:
+        output_dir = os.path.join(os.getcwd(), "packed_experts")
+    elif args.output_dir == "<MODEL>":
+        output_dir = os.path.join(model_path, "packed_experts")
+    else:
+        output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
     print(f"Output directory: {output_dir}")
 

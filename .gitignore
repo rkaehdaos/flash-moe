@@ -12,6 +12,18 @@ metal_infer/model_weights.bin
 metal_infer/model_weights.json
 metal_infer/vocab.bin
 metal_infer/tokenizer.bin
+metal_infer/expert_index.json
+
+# Packed experts (~209GB / ~120GB / lz4 variants — never commit)
+# Default output of repack_experts.py is ./packed_experts in the cwd.
+# Custom locations set via --experts-dir / FLASH_MOE_EXPERTS_DIR are usually
+# outside the repo and don't need ignore rules.
+metal_infer/packed_experts/
+metal_infer/packed_experts_2bit/
+metal_infer/packed_experts_lz4/
+/packed_experts/
+/packed_experts_2bit/
+/packed_experts_lz4/
 
 # Python
 __pycache__/

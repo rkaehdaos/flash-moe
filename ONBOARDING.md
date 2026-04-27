@@ -6,7 +6,9 @@ Step-by-step instructions to get the Qwen3.5-397B-A17B inference engine running 
 
 - **macOS** on Apple Silicon (M-series chip)
 - **48GB+ unified memory** recommended (the model streams 209GB from SSD)
-- **~420GB free disk space** (~209GB for the HuggingFace model + ~209GB for packed experts + ~6GB for extracted weights)
+- **Disk space** (~420GB peak, ~215GB after cleanup):
+  - **During onboarding**: ~209GB HF cache + ~209GB packed experts + ~6GB extracted weights
+  - **After step 12 cleanup** (HF cache deleted): ~209GB packed experts + ~6GB extracted weights
 - **Python 3.10+** (for weight extraction scripts)
 - **Xcode Command Line Tools** (`xcode-select --install`)
 - **Homebrew** (optional, for installing Python if needed)
@@ -53,23 +55,26 @@ pip install numpy safetensors torch
 
 ## 5. Verify Model Snapshot Path
 
-All source files resolve the model path relative to `$HOME` automatically. The default assumes the standard HuggingFace cache location:
+The Python scripts in steps 6-9 read the original safetensors from the HF cache. The default assumes:
 
 ```
 ~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/<hash>
 ```
 
-Verify your snapshot hash matches the one in the code:
+Verify your snapshot hash matches the one the scripts use:
 
 ```bash
 ls ~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/
 ```
 
-If the snapshot hash differs, update the suffix in these files:
-- `metal_infer/infer.m` — `MODEL_PATH_SUFFIX` define (~line 127)
-- `metal_infer/main.m` — `MODEL_PATH_SUFFIX` define (~line 81)
+If the snapshot hash differs, pass `--model <PATH>` to each Python script in steps 6-9, or update the hardcoded default in:
+- `metal_infer/extract_weights.py`
+- `metal_infer/generate_expert_index.py`
+- `metal_infer/export_vocab.py`
+- `metal_infer/export_tokenizer.py`
+- `metal_infer/repack_experts_2bit.py` (only if using 2-bit)
 
-The Python scripts and shell scripts use `~` / `$HOME` and the same snapshot hash.
+> **Note**: `MODEL_PATH_SUFFIX` in `infer.m`/`main.m` is only used as a *legacy fallback* for locating `packed_experts/`. After step 12 (HF cache deletion) it points at a path that no longer exists — that's fine, because the runtime resolves experts via `--experts-dir` / `FLASH_MOE_EXPERTS_DIR` / cwd before consulting it.
 
 ## 6. Extract Non-Expert Weights
 
@@ -95,14 +100,25 @@ Expected output: `expert_index.json` (~100KB) in `metal_infer/`.
 
 ## 8. Repack Expert Weights (~209GB)
 
-This creates contiguous per-layer binary files in `packed_experts/` inside the model directory. Each of the 60 layers produces a ~3.6GB file:
+This creates contiguous per-layer binary files in `packed_experts/`. Each of the 60 layers produces a ~3.6GB file. **The default output is `./packed_experts/` (the current working directory)** so the HF cache stays independent and can be deleted later.
 
 ```bash
 source .venv/bin/activate
-python ../repack_experts.py --index expert_index.json
+# Defaults: --index ./expert_index.json, --output-dir ./packed_experts
+python ../repack_experts.py
 ```
 
-This takes several minutes. Each layer is verified after writing. Expected output: 60 `layer_XX.bin` files in `<model_path>/packed_experts/`.
+This takes several minutes. Each layer is verified after writing. Expected output: 60 `layer_XX.bin` files in `metal_infer/packed_experts/`.
+
+If you prefer a different location (e.g. an external SSD), pass `--output-dir`:
+
+```bash
+python ../repack_experts.py --output-dir /Volumes/ExtSSD/flash-moe/packed_experts
+```
+
+The runtime resolves the experts directory in this order: `--experts-dir` flag → `FLASH_MOE_EXPERTS_DIR` env → `./packed_experts/` in the cwd → `<model_path>/packed_experts/` (legacy). So whichever location you pick, point `infer`/`metal_infer` to its **parent** with `--experts-dir` or set `FLASH_MOE_EXPERTS_DIR=<that parent>`.
+
+> **Legacy layout** (in-cache): pass `--output-dir "<MODEL>"` to write under the HF snapshot directory. You'll then have to keep the HF cache around forever — not recommended.
 
 ## 9. Export Vocabulary and Tokenizer
 
@@ -150,6 +166,52 @@ Warnings about unused variables/functions are expected and harmless.
 
 Expected performance on M3 Max (48GB): ~3.3-4.4 tok/s at 4-bit.
 
+## 12. (Optional) Delete the HuggingFace Cache to Reclaim ~209GB
+
+Once `packed_experts/` is generated outside the HF cache (step 8) and the binaries in step 6/9 are written into `metal_infer/`, the original safetensors are **no longer needed at runtime**. You can delete the HF cache and free ~209GB.
+
+### 12a. Verify everything you need is outside the HF cache
+
+```bash
+# Required runtime files in metal_infer/
+ls -lh metal_infer/{model_weights.bin,model_weights.json,vocab.bin,tokenizer.bin}
+
+# Packed experts at your chosen location (default: metal_infer/packed_experts/)
+ls metal_infer/packed_experts/ | wc -l   # should be 61 (60 layer_XX.bin + layout.json)
+du -sh metal_infer/packed_experts/        # ~209 GB
+```
+
+### 12b. Smoke-test inference end-to-end *before* deleting
+
+```bash
+cd metal_infer
+./infer --prompt "Hello" --tokens 5 --timing
+```
+
+Confirm tokens are produced and no `Cannot open <model_path>/...` errors appear.
+
+### 12c. Delete the HF snapshot
+
+```bash
+rm -rf ~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit
+```
+
+You can also delete `metal_infer/expert_index.json` (~100KB, only needed by `repack_experts.py`).
+
+### 12d. Re-run inference to confirm
+
+```bash
+./infer --prompt "Hello" --tokens 5
+```
+
+Since the HF cache is gone, the `MODEL_PATH_SUFFIX` path no longer exists — but the runtime never reads from it once `experts_dir` resolves through CLI/env/cwd. You should still see normal output.
+
+> **If you want experts on an external SSD**: instead of step 12c, leave the HF cache deleted and set the env var so future shells find experts on the SSD:
+> ```bash
+> echo 'export FLASH_MOE_EXPERTS_DIR=/Volumes/ExtSSD/flash-moe' >> ~/.zshrc
+> ```
+> (Pointing at the *parent* of `packed_experts/`.)
+
 ## Troubleshooting
 
 ### `Cannot open model_weights.bin`
@@ -174,16 +236,13 @@ Regenerate `vocab.bin` with the updated `export_vocab.py` (step 9). The script d
 
 After completing all steps, `metal_infer/` should contain these generated files:
 
-| File | Size | Created By |
-|------|------|------------|
-| `model_weights.bin` | ~5.5 GB | `extract_weights.py` |
-| `model_weights.json` | ~1 MB | `extract_weights.py` |
-| `expert_index.json` | ~100 KB | `generate_expert_index.py` |
-| `vocab.bin` | ~2.2 MB | `export_vocab.py` |
-| `tokenizer.bin` | ~7.8 MB | `export_tokenizer.py` |
+| File | Size | Created By | Required at runtime? |
+|------|------|------------|---------------------|
+| `model_weights.bin` | ~5.5 GB | `extract_weights.py` | yes |
+| `model_weights.json` | ~1 MB | `extract_weights.py` | yes |
+| `vocab.bin` | ~2.2 MB | `export_vocab.py` | yes |
+| `tokenizer.bin` | ~7.8 MB | `export_tokenizer.py` | yes |
+| `expert_index.json` | ~100 KB | `generate_expert_index.py` | no (only used during step 8) |
+| `packed_experts/` (60 layer files + layout.json) | ~209 GB | `repack_experts.py` | yes (location overridable via `--experts-dir` / `FLASH_MOE_EXPERTS_DIR`) |
 
-And the model directory should contain:
-
-| Directory | Size | Created By |
-|-----------|------|------------|
-| `packed_experts/` (60 layer files) | ~209 GB | `repack_experts.py` |
+After step 12, the HF cache directory (`~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/`) **does not need to exist**. The hardcoded `MODEL_PATH_SUFFIX` in `infer.m`/`main.m` is only used as a legacy fallback for `experts_dir` resolution, and only matters if you skipped step 8's default and wrote `packed_experts/` *into* the HF cache.

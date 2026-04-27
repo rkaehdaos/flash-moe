@@ -48,21 +48,26 @@ make fullbench    # 60-layer 전체 3회
 전체 절차는 `ONBOARDING.md` 참조. Python은 `mise.toml`로 3.13.13 고정. 가상 환경에서 `numpy safetensors torch` 설치 후 `metal_infer/`에서:
 
 ```bash
-python extract_weights.py        # → model_weights.bin (~5.5GB) + .json
-python generate_expert_index.py  # → expert_index.json (~100KB)
-python ../repack_experts.py --index expert_index.json   # → <model>/packed_experts/layer_XX.bin × 60 (~209GB)
-python export_vocab.py           # → vocab.bin (~2.2MB)
-python export_tokenizer.py       # → tokenizer.bin (~7.8MB)
+python extract_weights.py        # → metal_infer/model_weights.bin (~5.5GB) + .json
+python generate_expert_index.py  # → metal_infer/expert_index.json (~100KB)
+python ../repack_experts.py      # → ./packed_experts/layer_XX.bin × 60 (~209GB), 기본은 cwd
+python export_vocab.py           # → metal_infer/vocab.bin (~2.2MB)
+python export_tokenizer.py       # → metal_infer/tokenizer.bin (~7.8MB)
 ```
 
-2-bit 사용 시 `repack_experts_2bit.py`로 별도 `packed_experts_2bit/` 생성.
+2-bit 사용 시 `repack_experts_2bit.py --input-dir ./packed_experts --output-dir ./packed_experts_2bit`로 별도 변환.
 
-### 모델 경로 / 스냅샷 해시
+### 모델 경로 / 스냅샷 해시 / experts_dir 해소
 
-기본 경로는 `~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/<hash>`. 새 스냅샷을 받으면 **세 군데 모두** 해시를 갱신해야 한다:
-- `metal_infer/infer.m` 의 `MODEL_PATH_SUFFIX` (약 line 127)
-- `metal_infer/main.m` 의 `MODEL_PATH_SUFFIX` (약 line 81)
-- Python 스크립트들의 `--model` 기본값 (`extract_weights.py`, `generate_expert_index.py` 등)
+**Python 스크립트 (1회성)**: hf cache의 safetensors를 읽는다. 기본 경로는 `~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/<hash>`. 새 스냅샷을 받으면 각 스크립트의 `--model` 기본값을 갱신하거나 명령줄에서 `--model <PATH>`로 지정.
+
+**런타임 (`infer`/`metal_infer`)**: packed_experts의 부모 디렉토리(`experts_dir`)를 다음 우선순위로 결정:
+1. `--experts-dir <PATH>` CLI 플래그
+2. `FLASH_MOE_EXPERTS_DIR` 환경변수
+3. cwd에 `./packed_experts/layer_00.bin`이 있으면 `.`
+4. `<MODEL_PATH_SUFFIX>` 레거시 폴백
+
+따라서 `MODEL_PATH_SUFFIX`(infer.m line 127, main.m line 81)는 더 이상 필수가 아니다. ONBOARDING 단계 12 완료 후엔 hf cache 디렉토리 자체를 지워도 추론이 동작한다.
 
 ## 아키텍처 메모
 
@@ -85,7 +90,7 @@ python export_tokenizer.py       # → tokenizer.bin (~7.8MB)
 - **비전문가 가중치 (~5.5GB)**: 시작 시 `model_weights.bin`을 mmap. 토큰마다 한 번만 메모리 접근.
 - **전문가 가중치 (~209GB 4-bit / ~120GB 2-bit)**: 토큰마다 4 expert × 60 레이어 = **240 pread**. 사용자 영역 캐시 없음 — OS 페이지 캐시에 전적으로 의존.
 
-전문가 파일 레이아웃: `<model>/packed_experts/layer_XX.bin` 한 파일에 512 expert가 연속 배치. expert E의 시작 = `E × EXPERT_SIZE` (4-bit: 7077888 / 2-bit: 3932160 바이트). 한 expert 안의 9 컴포넌트(gate/up/down × weight/scales/biases) 오프셋은 `infer.m`/`main.m` 상단의 컴파일 타임 상수.
+전문가 파일 레이아웃: `<experts_dir>/packed_experts/layer_XX.bin` 한 파일에 512 expert가 연속 배치 (`experts_dir` 해소 규칙은 위의 "모델 경로 / experts_dir 해소" 참고). expert E의 시작 = `E × EXPERT_SIZE` (4-bit: 7077888 / 2-bit: 3932160 바이트). 한 expert 안의 9 컴포넌트(gate/up/down × weight/scales/biases) 오프셋은 `infer.m`/`main.m` 상단의 컴파일 타임 상수.
 
 ### 레이어당 파이프라인 (`infer.m: fused_layer_forward`, ~4900–5230)
 

@@ -401,13 +401,15 @@ def verify_expert(expert_4bit: bytes, expert_2bit: bytes) -> dict:
 def main():
     parser = argparse.ArgumentParser(
         description='Requantize 4-bit packed experts to 2-bit')
-    parser.add_argument('--model', type=str,
-                        default=os.path.expanduser(
-                            '~/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit'
-                            '/snapshots/39159bd8aa74f5c8446d2b2dc584f62bb51cb0d3'),
-                        help='Path to model directory (containing packed_experts/)')
-    parser.add_argument('--output', type=str, default=None,
-                        help='Output directory (default: MODEL/packed_experts_2bit)')
+    parser.add_argument('--input-dir', type=str, default=None,
+                        help='Directory containing packed_experts/layer_XX.bin '
+                             '(default: ./packed_experts)')
+    parser.add_argument('--output-dir', type=str, default=None,
+                        help='Output directory for 2-bit experts '
+                             '(default: sibling of input-dir named packed_experts_2bit)')
+    parser.add_argument('--model', type=str, default=None,
+                        help='[Legacy] model dir containing packed_experts/. '
+                             'Equivalent to --input-dir <MODEL>/packed_experts.')
     parser.add_argument('--layer', type=int, default=None,
                         help='Process only this layer (0-59). Default: all layers.')
     parser.add_argument('--verify', action='store_true',
@@ -416,9 +418,17 @@ def main():
                         help=f'Number of experts per layer (default: {NUM_EXPERTS})')
     args = parser.parse_args()
 
-    model_path = Path(args.model)
-    input_dir = model_path / 'packed_experts'
-    output_dir = Path(args.output) if args.output else model_path / 'packed_experts_2bit'
+    if args.input_dir:
+        input_dir = Path(args.input_dir).resolve()
+    elif args.model:
+        input_dir = (Path(args.model) / 'packed_experts').resolve()
+    else:
+        input_dir = (Path.cwd() / 'packed_experts').resolve()
+
+    if args.output_dir:
+        output_dir = Path(args.output_dir).resolve()
+    else:
+        output_dir = input_dir.parent / 'packed_experts_2bit'
 
     if not input_dir.exists():
         print(f"ERROR: {input_dir} not found", file=sys.stderr)
@@ -440,7 +450,6 @@ def main():
 
     num_experts = args.experts
 
-    print(f"Model:       {model_path}")
     print(f"Input:       {input_dir}")
     print(f"Output:      {output_dir}")
     print(f"Layers:      {layers}")

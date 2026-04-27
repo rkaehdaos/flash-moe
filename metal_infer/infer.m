@@ -6513,6 +6513,7 @@ static void print_usage(const char *prog) {
     printf("  --freq               Enable expert frequency tracking + analysis\n");
     printf("  --cache-telemetry    Report cold vs eviction misses and reuse distance\n");
     printf("  --2bit               Use 2-bit quantized experts (packed_experts_2bit/)\n");
+    printf("  --experts-dir PATH   Parent of packed_experts*/ (overrides FLASH_MOE_EXPERTS_DIR, cwd, --model)\n");
     printf("  --gpu-linear         Alias for the fused GPU delta-net path (default)\n");
     printf("  --predict            Enable temporal expert prediction (prefetch during CMD1_wait)\n");
     printf("  --collect-routing F  Log routing data to binary file F (for predictor training)\n");
@@ -6527,6 +6528,7 @@ int main(int argc, char **argv) {
         snprintf(default_model_path, sizeof(default_model_path), "%s/%s",
                  getenv("HOME") ? getenv("HOME") : "/tmp", MODEL_PATH_SUFFIX);
         const char *model_path = default_model_path;
+        const char *experts_dir = NULL;  // resolved below from CLI > env > cwd > model_path
         const char *weights_path = NULL;
         const char *manifest_path = NULL;
         const char *vocab_path = NULL;
@@ -6537,6 +6539,8 @@ int main(int argc, char **argv) {
         int cache_entries = 0;  // default 0: trust OS page cache (38% faster than Metal LRU)
         int malloc_cache_entries = 0;  // 0 = disabled (override with --malloc-cache)
         int serve_port = 0;  // 0 = disabled, >0 = HTTP serve mode
+
+        enum { OPT_EXPERTS_DIR = 0x100 };
 
         static struct option long_options[] = {
             {"model",         required_argument, 0, 'm'},
@@ -6555,6 +6559,7 @@ int main(int argc, char **argv) {
             {"freq",          no_argument,       0, 'F'},
             {"cache-telemetry", no_argument,     0, 'E'},
             {"2bit",          no_argument,       0, '2'},
+            {"experts-dir",   required_argument, 0, OPT_EXPERTS_DIR},
             {"gpu-linear",    no_argument,       0, 'G'},
             {"think-budget",  required_argument, 0, 'B'},
             {"serve",         required_argument, 0, 'R'},
@@ -6594,9 +6599,26 @@ int main(int argc, char **argv) {
                     break;
                 case 'B': g_think_budget = atoi(optarg); break;
                 case 'R': serve_port = atoi(optarg); break;
+                case OPT_EXPERTS_DIR: experts_dir = optarg; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default:  print_usage(argv[0]); return 1;
             }
+        }
+
+        // Resolve experts_dir: CLI > env > cwd > model_path (legacy).
+        // experts_dir is the *parent* of packed_experts/, packed_experts_2bit/, packed_experts_lz4/.
+        if (!experts_dir) {
+            const char *env_dir = getenv("FLASH_MOE_EXPERTS_DIR");
+            if (env_dir && env_dir[0]) experts_dir = env_dir;
+        }
+        if (!experts_dir) {
+            if (access("packed_experts/layer_00.bin", R_OK) == 0 ||
+                access("packed_experts_2bit/layer_00.bin", R_OK) == 0) {
+                experts_dir = ".";
+            }
+        }
+        if (!experts_dir) {
+            experts_dir = model_path;  // legacy: <model_path>/packed_experts/
         }
 
         // Build default paths
@@ -6653,6 +6675,7 @@ int main(int argc, char **argv) {
 
         printf("=== Qwen3.5-397B-A17B Metal Inference Engine ===\n");
         printf("Model:    %s\n", model_path);
+        printf("Experts:  %s\n", experts_dir);
         printf("Weights:  %s\n", weights_path);
         printf("Manifest: %s\n", manifest_path);
         printf("Vocab:    %s\n", vocab_path);
@@ -6722,11 +6745,11 @@ int main(int argc, char **argv) {
         // ---- Auto-detect 2-bit experts ----
         if (!g_use_2bit) {
             char probe[1024];
-            snprintf(probe, sizeof(probe), "%s/packed_experts_2bit/layer_00.bin", model_path);
+            snprintf(probe, sizeof(probe), "%s/packed_experts_2bit/layer_00.bin", experts_dir);
             int pfd = open(probe, O_RDONLY);
             if (pfd >= 0) {
                 close(pfd);
-                snprintf(probe, sizeof(probe), "%s/packed_experts/layer_00.bin", model_path);
+                snprintf(probe, sizeof(probe), "%s/packed_experts/layer_00.bin", experts_dir);
                 int pfd4 = open(probe, O_RDONLY);
                 if (pfd4 < 0) {
                     g_use_2bit = 1;
@@ -6755,7 +6778,7 @@ int main(int argc, char **argv) {
 
         for (int i = 0; i < NUM_LAYERS; i++) {
             char path[1024];
-            snprintf(path, sizeof(path), "%s/%s/layer_%02d.bin", model_path,
+            snprintf(path, sizeof(path), "%s/%s/layer_%02d.bin", experts_dir,
                      g_use_2bit ? "packed_experts_2bit" : "packed_experts", i);
             layer_fds[i] = open(path, O_RDONLY);
             layer_fds_cold[i] = -1;  // no longer used (trust OS page cache)
@@ -6785,12 +6808,12 @@ int main(int argc, char **argv) {
         // ---- LZ4 compressed experts: auto-detect and load ----
         {
             char lz4_probe[1024];
-            snprintf(lz4_probe, sizeof(lz4_probe), "%s/packed_experts_lz4/layer_00.bin", model_path);
+            snprintf(lz4_probe, sizeof(lz4_probe), "%s/packed_experts_lz4/layer_00.bin", experts_dir);
             if (!g_use_2bit && access(lz4_probe, R_OK) == 0) {
                 int lz4_layers = 0;
                 for (int i = 0; i < NUM_LAYERS; i++) {
                     char lz4_path[1024];
-                    snprintf(lz4_path, sizeof(lz4_path), "%s/packed_experts_lz4/layer_%02d.bin", model_path, i);
+                    snprintf(lz4_path, sizeof(lz4_path), "%s/packed_experts_lz4/layer_%02d.bin", experts_dir, i);
                     int lz4_fd = open(lz4_path, O_RDONLY);
                     if (lz4_fd >= 0) {
                         // Load index header (512 entries × 16 bytes = 8KB)
