@@ -78,7 +78,6 @@ def main():
     print(f"  Merges: {len(merges)} rules")
     print(f"  Added tokens: {len(added)} entries")
 
-    import os
     sz = os.path.getsize(out_path)
     print(f"  File size: {sz / 1024 / 1024:.1f} MB")
 
